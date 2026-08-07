@@ -48,6 +48,7 @@ import (
 	helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 	"k8s.io/kubernetes/pkg/controller"
 	utillabels "k8s.io/kubernetes/pkg/util/labels"
+	"k8s.io/utils/lru"
 	utilnet "k8s.io/utils/net"
 )
 
@@ -58,6 +59,11 @@ const (
 	//
 	// 5ms, 10ms, 20ms, 40ms, 80ms, 160ms, 320ms, 640ms, 1.3s, 2.6s, 5.1s, 10.2s, 20.4s, 41s, 82s
 	maxRetries = 15
+
+	// maxPodProjectionCacheEntries bounds retained Pod projections. At 1,024
+	// entries, representative 15-label Pods retain about 0.7 MiB; retaining old
+	// or deleted Pod label maps can increase the total memory footprint.
+	maxPodProjectionCacheEntries = 1_024
 
 	// maxCapacity represents the maximum number of addresses that should be
 	// stored in an Endpoints resource. In a future release, this controller
@@ -91,6 +97,7 @@ func NewEndpointController(ctx context.Context, podInformer coreinformers.PodInf
 			},
 		),
 		podQueue:         workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[*endpointsliceutil.PodProjectionKey]()),
+		projectionCache:  lru.New(maxPodProjectionCacheEntries),
 		workerLoopPeriod: time.Second,
 	}
 
@@ -168,6 +175,10 @@ type Controller struct {
 	// This operation can be expensive when large number of services exist in the pod's namespace and
 	// label selection logic has to be evaluated against each service.
 	podQueue workqueue.TypedRateLimitingInterface[*endpointsliceutil.PodProjectionKey]
+
+	// projectionCache reuses equivalent Pod projection pointers so the queue
+	// can coalesce them while bounding the number of retained projections.
+	projectionCache *lru.Cache
 
 	// workerLoopPeriod is the time between worker runs. The workers process the queue of service and pod changes.
 	workerLoopPeriod time.Duration
@@ -285,9 +296,15 @@ func (e *Controller) onServiceDelete(obj interface{}) {
 
 // onPodUpdate enqueues the pod's projection key on Add/Update/Delete events, to find matching services later.
 func (e *Controller) onPodUpdate(old, cur interface{}) {
-	key := endpointsliceutil.GetPodUpdateProjectionKey(old, cur)
-	if key != nil {
-		e.podQueue.Add(key)
+	projection := endpointsliceutil.GetPodUpdateProjectionKey(old, cur)
+	if projection != nil {
+		key := projection.CacheKey()
+		if cachedProjection, found := e.projectionCache.Get(key); found {
+			projection = cachedProjection.(*endpointsliceutil.PodProjectionKey)
+		} else {
+			e.projectionCache.Add(key, projection)
+		}
+		e.podQueue.Add(projection)
 	}
 }
 

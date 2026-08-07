@@ -45,6 +45,7 @@ import (
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/kubernetes/pkg/controller"
 	endpointslicepkg "k8s.io/kubernetes/pkg/controller/util/endpointslice"
+	"k8s.io/utils/lru"
 	"k8s.io/utils/ptr"
 )
 
@@ -1311,6 +1312,194 @@ func TestSyncService(t *testing.T) {
 			assert.ElementsMatch(t, testcase.expectedEndpoints, slice.Endpoints)
 		})
 	}
+}
+
+func TestPodQueueDeduplicatesEquivalentProjections(t *testing.T) {
+	type podEvent struct {
+		old *v1.Pod
+		cur *v1.Pod
+	}
+
+	pod := func(name, namespace string) *v1.Pod {
+		p := newPod(0, namespace, true, 0, false)
+		p.Name = name
+		p.Labels = map[string]string{"app": "test"}
+		return p
+	}
+
+	oldWithoutLabels := pod("second", metav1.NamespaceDefault)
+	oldWithoutLabels.Labels = map[string]string{}
+	curWithLabels := oldWithoutLabels.DeepCopy()
+	curWithLabels.Labels = map[string]string{"app": "test"}
+	curWithLabels.ResourceVersion = "2"
+
+	tests := []struct {
+		name         string
+		events       []podEvent
+		wantQueueLen int
+	}{
+		{
+			name:         "equivalent additions are coalesced",
+			events:       []podEvent{{cur: pod("first", metav1.NamespaceDefault)}, {cur: pod("second", metav1.NamespaceDefault)}},
+			wantQueueLen: 1,
+		},
+		{
+			name:         "different namespaces remain distinct",
+			events:       []podEvent{{cur: pod("first", "first")}, {cur: pod("second", "second")}},
+			wantQueueLen: 2,
+		},
+		{
+			name:         "empty old labels remain distinct from additions",
+			events:       []podEvent{{cur: pod("first", metav1.NamespaceDefault)}, {old: oldWithoutLabels, cur: curWithLabels}},
+			wantQueueLen: 2,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, esController := newController(t, nil, 0)
+			t.Cleanup(esController.podQueue.ShutDown)
+
+			for _, event := range test.events {
+				esController.onPodUpdate(event.old, event.cur)
+			}
+
+			assert.Equal(t, test.wantQueueLen, esController.podQueue.Len())
+		})
+	}
+}
+
+func TestPodQueueReusesInternedProjection(t *testing.T) {
+	_, esController := newController(t, nil, 0)
+	t.Cleanup(esController.podQueue.ShutDown)
+
+	first := newPod(0, metav1.NamespaceDefault, true, 0, false)
+	first.Labels = map[string]string{"app": "test"}
+	second := newPod(1, metav1.NamespaceDefault, true, 0, false)
+	second.Labels = map[string]string{"app": "test"}
+
+	esController.onPodUpdate(nil, first)
+	key := endpointsliceutil.GetPodUpdateProjectionKey(nil, first).CacheKey()
+	cached, found := esController.projectionCache.Get(key)
+	require.True(t, found)
+
+	esController.onPodUpdate(nil, second)
+	require.Equal(t, 1, esController.podQueue.Len())
+
+	queued, shutdown := esController.podQueue.Get()
+	require.False(t, shutdown)
+	require.Same(t, cached, queued, "equivalent events must reuse the interned projection pointer")
+	esController.podQueue.Done(queued)
+}
+
+func TestPodQueuePreservesLabelTransitions(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		evict bool
+	}{
+		{name: "cached projection"},
+		{name: "evicted projection", evict: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, esController := newController(t, nil, 0)
+			t.Cleanup(esController.podQueue.ShutDown)
+
+			for _, app := range []string{"old", "new"} {
+				err := esController.serviceStore.Add(&v1.Service{
+					ObjectMeta: metav1.ObjectMeta{Name: app, Namespace: metav1.NamespaceDefault},
+					Spec:       v1.ServiceSpec{Selector: map[string]string{"app": app}},
+				})
+				require.NoError(t, err)
+			}
+
+			old := newPod(0, metav1.NamespaceDefault, true, 0, false)
+			old.Labels = map[string]string{"app": "old"}
+			cur := old.DeepCopy()
+			cur.Labels = map[string]string{"app": "new"}
+			cur.ResourceVersion = "2"
+
+			esController.onPodUpdate(old, cur)
+			require.Equal(t, 1, esController.podQueue.Len())
+			if test.evict {
+				esController.projectionCache.Clear()
+			}
+
+			logger, _ := ktesting.NewTestContext(t)
+			require.True(t, esController.processNextPodWorkItem(logger))
+			require.Equal(t, 2, esController.serviceQueue.Len())
+
+			var queuedServices []string
+			for esController.serviceQueue.Len() > 0 {
+				key, shutdown := esController.serviceQueue.Get()
+				require.False(t, shutdown)
+				queuedServices = append(queuedServices, key)
+				esController.serviceQueue.Done(key)
+			}
+			assert.ElementsMatch(t, []string{"default/old", "default/new"}, queuedServices)
+		})
+	}
+}
+
+func TestPodQueueProjectionCacheEviction(t *testing.T) {
+	_, esController := newController(t, nil, 0)
+	t.Cleanup(esController.podQueue.ShutDown)
+	esController.projectionCache = lru.New(1)
+
+	var pods []*v1.Pod
+	var firstProjection *endpointsliceutil.PodProjectionKey
+	for index, app := range []string{"first", "second"} {
+		err := esController.serviceStore.Add(&v1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: app, Namespace: metav1.NamespaceDefault},
+			Spec:       v1.ServiceSpec{Selector: map[string]string{"app": app}},
+		})
+		require.NoError(t, err)
+
+		pod := newPod(index, metav1.NamespaceDefault, true, 0, false)
+		pod.Labels = map[string]string{"app": app}
+		pods = append(pods, pod)
+		esController.onPodUpdate(nil, pod)
+		if index == 0 {
+			key := endpointsliceutil.GetPodUpdateProjectionKey(nil, pod).CacheKey()
+			cached, found := esController.projectionCache.Get(key)
+			require.True(t, found)
+			firstProjection = cached.(*endpointsliceutil.PodProjectionKey)
+		}
+	}
+
+	require.Equal(t, 2, esController.podQueue.Len())
+	require.Equal(t, 1, esController.projectionCache.Len(), "the projection cache must remain bounded")
+
+	firstKey := endpointsliceutil.GetPodUpdateProjectionKey(nil, pods[0]).CacheKey()
+	secondKey := endpointsliceutil.GetPodUpdateProjectionKey(nil, pods[1]).CacheKey()
+	_, found := esController.projectionCache.Get(firstKey)
+	require.False(t, found, "the least-recently-added projection should be evicted")
+	_, found = esController.projectionCache.Get(secondKey)
+	require.True(t, found, "the most recent projection should remain cached")
+
+	// Eviction can prevent later equivalent events from sharing a pointer,
+	// but projections already in the queue remain valid and must not be lost.
+	replacement := pods[0].DeepCopy()
+	replacement.Name = "replacement"
+	esController.onPodUpdate(nil, replacement)
+	require.Equal(t, 3, esController.podQueue.Len())
+	cached, found := esController.projectionCache.Get(firstKey)
+	require.True(t, found)
+	require.NotSame(t, firstProjection, cached)
+
+	logger, _ := ktesting.NewTestContext(t)
+	for esController.podQueue.Len() > 0 {
+		require.True(t, esController.processNextPodWorkItem(logger))
+	}
+	require.Equal(t, 2, esController.serviceQueue.Len(), "evicted projections must still enqueue their matching Services")
+
+	var queuedServices []string
+	for esController.serviceQueue.Len() > 0 {
+		key, shutdown := esController.serviceQueue.Get()
+		require.False(t, shutdown)
+		queuedServices = append(queuedServices, key)
+		esController.serviceQueue.Done(key)
+	}
+	assert.ElementsMatch(t, []string{"default/first", "default/second"}, queuedServices)
 }
 
 // TestPodAddsBatching verifies that endpoint updates caused by pod addition are batched together.

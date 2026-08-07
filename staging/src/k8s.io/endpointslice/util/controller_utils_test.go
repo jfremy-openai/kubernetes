@@ -25,6 +25,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	discovery "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
@@ -94,6 +95,123 @@ func TestDetermineNeededServiceUpdates(t *testing.T) {
 			retval = determineNeededServiceUpdates(testCase.a, testCase.b, true)
 			if !retval.Equal(testCase.union) {
 				t.Errorf("%s (with podChanged=true): expected: %v  got: %v", testCase.name, sets.List(testCase.union), sets.List(retval))
+			}
+		})
+	}
+}
+
+func TestPodProjectionCacheKey(t *testing.T) {
+	currentLabels := labels.Set{"app": "example", "version": "v1"}
+
+	tests := []struct {
+		name       string
+		projection PodProjectionKey
+		wantKey    PodProjectionCacheKey
+	}{
+		{
+			name: "current labels are canonicalized",
+			projection: PodProjectionKey{
+				Namespace: "default",
+				Labels:    labels.Set{"version": "v1", "app": "example"},
+			},
+			wantKey: PodProjectionCacheKey{
+				Namespace: "default",
+				Labels:    "app=example,version=v1",
+			},
+		},
+		{
+			name: "namespaces remain distinct",
+			projection: PodProjectionKey{
+				Namespace: "other",
+				Labels:    currentLabels,
+			},
+			wantKey: PodProjectionCacheKey{
+				Namespace: "other",
+				Labels:    "app=example,version=v1",
+			},
+		},
+		{
+			name: "current labels remain distinct",
+			projection: PodProjectionKey{
+				Namespace: "default",
+				Labels:    labels.Set{"app": "example", "version": "v2"},
+			},
+			wantKey: PodProjectionCacheKey{
+				Namespace: "default",
+				Labels:    "app=example,version=v2",
+			},
+		},
+		{
+			name: "previous labels are canonicalized",
+			projection: PodProjectionKey{
+				Namespace: "default",
+				Labels:    labels.Set{"app": "example", "version": "v2"},
+				OldLabels: labels.Set{"version": "v1", "app": "example"},
+			},
+			wantKey: PodProjectionCacheKey{
+				Namespace:    "default",
+				Labels:       "app=example,version=v2",
+				OldLabels:    "app=example,version=v1",
+				HasOldLabels: true,
+			},
+		},
+		{
+			name: "current and previous prefix labels are ordered by key",
+			projection: PodProjectionKey{
+				Namespace: "default",
+				Labels: labels.Set{
+					"app.kubernetes.io/name": "current",
+					"app":                    "current",
+				},
+				OldLabels: labels.Set{
+					"app.kubernetes.io/name": "previous",
+					"app":                    "previous",
+				},
+			},
+			wantKey: PodProjectionCacheKey{
+				Namespace:    "default",
+				Labels:       "app=current,app.kubernetes.io/name=current",
+				OldLabels:    "app=previous,app.kubernetes.io/name=previous",
+				HasOldLabels: true,
+			},
+		},
+		{
+			name: "empty previous labels remain distinct from absent previous labels",
+			projection: PodProjectionKey{
+				Namespace: "default",
+				Labels:    currentLabels,
+				OldLabels: labels.Set{},
+			},
+			wantKey: PodProjectionCacheKey{
+				Namespace:    "default",
+				Labels:       "app=example,version=v1",
+				HasOldLabels: true,
+			},
+		},
+		{
+			name: "pod changes remain distinct",
+			projection: PodProjectionKey{
+				Namespace:  "default",
+				Labels:     currentLabels,
+				PodChanged: true,
+			},
+			wantKey: PodProjectionCacheKey{
+				Namespace:  "default",
+				Labels:     "app=example,version=v1",
+				PodChanged: true,
+			},
+		},
+		{
+			name:       "nil current labels normalize to an empty label set",
+			projection: PodProjectionKey{Namespace: "default"},
+			wantKey:    PodProjectionCacheKey{Namespace: "default"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := test.projection.CacheKey(); got != test.wantKey {
+				t.Errorf("unexpected projection cache key: got %#v, want %#v", got, test.wantKey)
 			}
 		})
 	}

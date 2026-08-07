@@ -55,6 +55,29 @@ type PodProjectionKey struct {
 	PodChanged bool       // set to true if the pod's fields changed in a way that may affect its endpoints membership
 }
 
+// PodProjectionCacheKey is a comparable representation of a pod projection.
+// Canonical label strings allow equivalent projections to share a cache entry.
+type PodProjectionCacheKey struct {
+	Namespace string
+	Labels    string
+	OldLabels string
+	// Preserve empty previous labels, which still require checking the prior
+	// Service membership, separately from absent previous labels.
+	HasOldLabels bool
+	PodChanged   bool
+}
+
+// CacheKey returns a comparable key with deterministic label ordering.
+func (key *PodProjectionKey) CacheKey() PodProjectionCacheKey {
+	return PodProjectionCacheKey{
+		Namespace:    key.Namespace,
+		Labels:       labels.ValidatedSetSelector(key.Labels).String(),
+		OldLabels:    labels.ValidatedSetSelector(key.OldLabels).String(),
+		HasOldLabels: key.OldLabels != nil,
+		PodChanged:   key.PodChanged,
+	}
+}
+
 func GetPodUpdateProjectionKey(oldObj, newObj interface{}) *PodProjectionKey {
 	newPod := getPodFromObject(newObj)
 	oldPod := getPodFromObject(oldObj)

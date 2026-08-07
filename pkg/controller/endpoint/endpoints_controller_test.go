@@ -1847,6 +1847,114 @@ func TestLastTriggerChangeTimeAnnotation_AnnotationCleared(t *testing.T) {
 	endpointsHandler.ValidateRequest(t, "/api/v1/namespaces/"+ns+"/endpoints/foo", "PUT", &data)
 }
 
+func TestPodQueueDeduplicatesEquivalentProjections(t *testing.T) {
+	type podEvent struct {
+		old *v1.Pod
+		cur *v1.Pod
+	}
+
+	pod := func(name, namespace string) *v1.Pod {
+		p := testPod(namespace, 0, 1, true, ipv4only)
+		p.Name = name
+		p.Labels = map[string]string{"app": "test"}
+		return p
+	}
+
+	oldWithoutLabels := pod("second", metav1.NamespaceDefault)
+	oldWithoutLabels.Labels = map[string]string{}
+	curWithLabels := oldWithoutLabels.DeepCopy()
+	curWithLabels.Labels = map[string]string{"app": "test"}
+	curWithLabels.ResourceVersion = "2"
+
+	tests := []struct {
+		name         string
+		events       []podEvent
+		wantQueueLen int
+	}{
+		{"equivalent add and delete events across pods are coalesced", []podEvent{{cur: pod("first", metav1.NamespaceDefault)}, {cur: pod("second", metav1.NamespaceDefault)}, {old: pod("third", metav1.NamespaceDefault)}}, 1},
+		{"different namespaces are not coalesced", []podEvent{{cur: pod("first", "first")}, {cur: pod("second", "second")}}, 2},
+		{"empty previous labels remain distinct from absent previous labels", []podEvent{{cur: pod("first", metav1.NamespaceDefault)}, {old: oldWithoutLabels, cur: curWithLabels}}, 2},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			_, endpoints := newFakeController(tCtx, 0)
+			t.Cleanup(endpoints.queue.ShutDown)
+			t.Cleanup(endpoints.podQueue.ShutDown)
+
+			for _, event := range test.events {
+				endpoints.onPodUpdate(event.old, event.cur)
+			}
+
+			if got := endpoints.podQueue.Len(); got != test.wantQueueLen {
+				t.Errorf("expected %d queued Pod projections, got %d", test.wantQueueLen, got)
+			}
+		})
+	}
+}
+
+func TestPodQueuePreservesLabelTransitions(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		evictProjection bool
+	}{
+		{name: "cached projection"},
+		{name: "evicted projection", evictProjection: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			_, endpoints := newFakeController(tCtx, 0)
+			t.Cleanup(endpoints.queue.ShutDown)
+			t.Cleanup(endpoints.podQueue.ShutDown)
+
+			for _, app := range []string{"old", "new"} {
+				service := &v1.Service{
+					ObjectMeta: metav1.ObjectMeta{Name: app, Namespace: metav1.NamespaceDefault},
+					Spec:       v1.ServiceSpec{Selector: map[string]string{"app": app}},
+				}
+				if err := endpoints.serviceStore.Add(service); err != nil {
+					t.Fatalf("failed to add Service %q to informer cache: %v", service.Name, err)
+				}
+			}
+
+			oldPod := testPod(metav1.NamespaceDefault, 0, 1, true, ipv4only)
+			oldPod.Labels = map[string]string{"app": "old"}
+			updatedPod := oldPod.DeepCopy()
+			updatedPod.Labels = map[string]string{"app": "new"}
+			updatedPod.ResourceVersion = "2"
+
+			endpoints.onPodUpdate(oldPod, updatedPod)
+			if got := endpoints.podQueue.Len(); got != 1 {
+				t.Fatalf("expected one queued Pod projection, got %d", got)
+			}
+			if test.evictProjection {
+				endpoints.projectionCache.Clear()
+			}
+			if !endpoints.processNextPodWorkItem(tCtx) {
+				t.Fatal("Pod workqueue unexpectedly shut down")
+			}
+
+			wantServices := map[string]bool{"default/old": true, "default/new": true}
+			if got := endpoints.queue.Len(); got != len(wantServices) {
+				t.Fatalf("expected %d queued Services, got %d", len(wantServices), got)
+			}
+			gotServices := make(map[string]bool, len(wantServices))
+			for range wantServices {
+				service, shutdown := endpoints.queue.Get()
+				if shutdown {
+					t.Fatal("Service workqueue unexpectedly shut down")
+				}
+				gotServices[service] = true
+				endpoints.queue.Done(service)
+			}
+			if diff := cmp.Diff(wantServices, gotServices); diff != "" {
+				t.Errorf("unexpected queued Services (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestPodUpdatesBatching verifies that endpoint updates caused by pod updates are batched together.
 // This test uses real time.Sleep, as there is no easy way to mock time in endpoints controller now.
 // TODO(mborsz): Migrate this test to mock clock when possible.
