@@ -115,7 +115,7 @@ func (s *hpaSelectorStore) HPAsMatchingPods(namespace string, pods []*v1.Pod, li
 	// Pods from the same ReplicaSet typically share identical labels.
 	uniqueLabels := make(map[string]labels.Set)
 	for _, pod := range pods {
-		key := labels.Set(pod.Labels).String()
+		key := labels.ValidatedSetSelector(pod.Labels).String()
 		if _, seen := uniqueLabels[key]; !seen {
 			uniqueLabels[key] = labels.Set(pod.Labels)
 		}

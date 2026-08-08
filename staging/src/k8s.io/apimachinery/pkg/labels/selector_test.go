@@ -857,29 +857,66 @@ func BenchmarkSetSelector(b *testing.B) {
 
 func TestSetSelectorString(t *testing.T) {
 	cases := []struct {
-		set Set
-		out string
+		name string
+		set  Set
+		out  string
 	}{
 		{
-			Set{},
-			"",
+			name: "nil selector",
 		},
 		{
-			Set{"app": "foo"},
-			"app=foo",
+			name: "empty selector",
+			set:  Set{},
 		},
 		{
-			Set{"app": "foo", "a": "b"},
-			"a=b,app=foo",
+			name: "single label",
+			set:  Set{"app": "foo"},
+			out:  "app=foo",
+		},
+		{
+			name: "single empty value",
+			set:  Set{"app": ""},
+			out:  "app=",
+		},
+		{
+			name: "multiple labels",
+			set:  Set{"app": "foo", "a": "b"},
+			out:  "a=b,app=foo",
+		},
+		{
+			name: "prefixes and punctuation remain ordered by key",
+			set: Set{
+				"app":                    "plain",
+				"app-variant":            "hyphen",
+				"app.kubernetes.io/name": "dotted",
+				"app/name":               "slash",
+				"app0":                   "digit",
+				"app_0":                  "underscore",
+			},
+			out: "app=plain,app-variant=hyphen,app.kubernetes.io/name=dotted,app/name=slash,app0=digit,app_0=underscore",
 		},
 	}
 
 	for _, tt := range cases {
-		t.Run(tt.out, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			if got := ValidatedSetSelector(tt.set).String(); tt.out != got {
 				t.Fatalf("expected %v, got %v", tt.out, got)
 			}
 		})
+	}
+}
+
+func TestSetSelectorStringAllocations(t *testing.T) {
+	selector := ValidatedSetSelector{
+		"app":                    "example",
+		"app.kubernetes.io/name": "example",
+		"pod-template-hash":      "0123456789",
+	}
+	allocations := testing.AllocsPerRun(100, func() {
+		selector.String()
+	})
+	if allocations > 2 {
+		t.Errorf("serializing multiple labels allocated %.0f times, want at most 2", allocations)
 	}
 }
 

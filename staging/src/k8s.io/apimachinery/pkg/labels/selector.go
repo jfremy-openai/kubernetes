@@ -1025,22 +1025,32 @@ func (s ValidatedSetSelector) Empty() bool {
 }
 
 func (s ValidatedSetSelector) String() string {
+	switch len(s) {
+	case 0:
+		return ""
+	case 1:
+		for key, value := range s {
+			return key + "=" + value
+		}
+	}
+
 	keys := make([]string, 0, len(s))
-	for k := range s {
-		keys = append(keys, k)
+	size := len(s) - 1
+	for key, value := range s {
+		keys = append(keys, key)
+		size += len(key) + 1 + len(value)
 	}
 	// Ensure deterministic output
 	sort.Strings(keys)
-	b := strings.Builder{}
+	var b strings.Builder
+	b.Grow(size)
 	for i, key := range keys {
-		v := s[key]
-		b.Grow(len(key) + 2 + len(v))
 		if i != 0 {
-			b.WriteString(",")
+			b.WriteByte(',')
 		}
 		b.WriteString(key)
-		b.WriteString("=")
-		b.WriteString(v)
+		b.WriteByte('=')
+		b.WriteString(s[key])
 	}
 	return b.String()
 }
